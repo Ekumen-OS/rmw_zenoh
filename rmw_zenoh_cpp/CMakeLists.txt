@@ -17,8 +17,12 @@ find_package(nlohmann_json REQUIRED)
 find_package(rcpputils REQUIRED)
 find_package(rcutils REQUIRED)
 find_package(rosidl_buffer_backend_registry REQUIRED)
+find_package(rosidl_runtime_c REQUIRED)
+find_package(rosidl_typesupport_c REQUIRED)
 find_package(rosidl_typesupport_fastrtps_c REQUIRED)
 find_package(rosidl_typesupport_fastrtps_cpp REQUIRED)
+find_package(rosidl_typesupport_xcdr_c REQUIRED)
+find_package(rosidl_typesupport_xcdr_cpp REQUIRED)
 find_package(rmw REQUIRED)
 find_package(rmw_test_fixture REQUIRED)
 find_package(tracetools REQUIRED)
@@ -36,6 +40,7 @@ add_library(rmw_zenoh_cpp SHARED
   src/detail/logging.cpp
   src/detail/message_type_support.cpp
   src/detail/qos.cpp
+  src/detail/region_context.cpp
   src/detail/rmw_client_data.cpp
   src/detail/rmw_context_impl_s.cpp
   src/detail/rmw_publisher_data.cpp
@@ -68,8 +73,12 @@ target_link_libraries(rmw_zenoh_cpp
     rcpputils::rcpputils
     rcutils::rcutils
     rosidl_buffer_backend_registry::rosidl_buffer_backend_registry
+    rosidl_runtime_c::rosidl_runtime_c
+    rosidl_typesupport_c::rosidl_typesupport_c
     rosidl_typesupport_fastrtps_c::rosidl_typesupport_fastrtps_c
     rosidl_typesupport_fastrtps_cpp::rosidl_typesupport_fastrtps_cpp
+    rosidl_typesupport_xcdr_c::rosidl_typesupport_xcdr_c
+    rosidl_typesupport_xcdr_cpp::rosidl_typesupport_xcdr_cpp
     rmw::rmw
     tracetools::tracetools
     zenohcxx::zenohc
@@ -138,6 +147,22 @@ if(BUILD_TESTING)
   ament_xmllint()
 
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(rosidl_typesupport_xcdr_cpp_tests REQUIRED)
+  ament_add_gtest(test_region_context
+    test/test_region_context.cpp
+    src/detail/region_context.cpp
+  )
+  target_include_directories(test_region_context PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test_region_context
+    rmw::rmw
+    rosidl_runtime_c::rosidl_runtime_c
+    rosidl_typesupport_c::rosidl_typesupport_c
+    rosidl_typesupport_xcdr_c::rosidl_typesupport_xcdr_c
+    rosidl_typesupport_xcdr_cpp::rosidl_typesupport_xcdr_cpp
+    rosidl_typesupport_xcdr_cpp_tests::rosidl_typesupport_xcdr_cpp_tests__rosidl_typesupport_cpp
+    ament_cmake_ros_core::ament_ros_defaults
+  )
+
   ament_add_gtest(test_endpoint_info test/test_endpoint_info.cpp)
   target_include_directories(test_endpoint_info PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test_endpoint_info

@@ -42,10 +42,20 @@
 
 namespace rmw_zenoh_cpp
 {
+class RegionContext;
 ///=============================================================================
 class PublisherData final
 {
 public:
+  std::shared_ptr<RegionContext> region;
+
+  bool has_region_loans() const;
+  rmw_ret_t borrow_region(
+    const rosidl_message_type_support_t * type_support,
+    const rosidl_runtime_c__message_context_t * context, void ** message);
+  rmw_ret_t publish_region(void ** message);
+  rmw_ret_t return_region(void * message);
+
   // Make a shared_ptr of PublisherData.
   static std::shared_ptr<PublisherData> make(
     std::shared_ptr<zenoh::Session> session,
@@ -95,6 +105,16 @@ public:
   ~PublisherData();
 
 private:
+  struct RegionLoan
+  {
+    std::shared_ptr<RegionContext> baseline;
+    std::shared_ptr<RegionContext> effective;
+    std::vector<uint8_t> bytes;
+    void * view{nullptr};
+    ~RegionLoan();
+  };
+  std::unordered_map<void *, std::unique_ptr<RegionLoan>> region_loans_;
+
   // Structures for Buffer-aware publishers
   struct SubscriberInfo
   {

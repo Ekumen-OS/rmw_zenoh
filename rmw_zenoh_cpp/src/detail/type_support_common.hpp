@@ -20,7 +20,10 @@
 #define DETAIL__TYPE_SUPPORT_COMMON_HPP_
 
 #include <string>
+#include <memory>
 
+#include "message_type_support.hpp"
+#include "rosidl_runtime_c/message_type_support_struct.h"
 #include "rosidl_typesupport_fastrtps_c/identifier.h"
 #include "rosidl_typesupport_fastrtps_cpp/identifier.hpp"
 #include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
@@ -32,6 +35,16 @@ namespace rmw_zenoh_cpp
 {
 ///=============================================================================
 std::string _create_type_name(const message_type_support_callbacks_t * members);
+
+// Region endpoints advertise the ordinary ROS type but never serialize a view
+// using the ordinary Fast RTPS callbacks.
+struct TopicType
+{
+  explicit TopicType(const rosidl_message_type_support_t * support);
+  std::unique_ptr<MessageTypeSupport> serializer;
+  std::string name;
+  bool has_buffer_fields{false};
+};
 }  // namespace rmw_zenoh_cpp
 
 #endif  // DETAIL__TYPE_SUPPORT_COMMON_HPP_

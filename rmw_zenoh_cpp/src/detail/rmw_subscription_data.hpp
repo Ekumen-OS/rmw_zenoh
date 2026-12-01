@@ -46,10 +46,19 @@
 
 namespace rmw_zenoh_cpp
 {
+class RegionContext;
 ///=============================================================================
 class SubscriptionData final : public std::enable_shared_from_this<SubscriptionData>
 {
 public:
+  std::shared_ptr<RegionContext> region;
+
+  bool has_region_loans() const;
+  rmw_ret_t take_region(
+    const rosidl_runtime_c__message_context_t * context, void ** message,
+    bool * taken, rmw_message_info_t * info);
+  rmw_ret_t return_region(void * message);
+
   struct Message
   {
     Message(
@@ -128,6 +137,16 @@ public:
   ~SubscriptionData();
 
 private:
+  struct RegionLoan
+  {
+    std::shared_ptr<RegionContext> baseline;
+    std::unique_ptr<Message> sample;
+    void * view{nullptr};
+    ~RegionLoan();
+  };
+  std::unordered_map<void *, std::unique_ptr<RegionLoan>> region_loans_;
+  void fill_message_info(const Message & sample, rmw_message_info_t * info);
+
   struct PublisherInfo
   {
     rmw_gid_t gid{};

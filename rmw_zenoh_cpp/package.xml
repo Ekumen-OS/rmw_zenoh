@@ -23,8 +23,12 @@
   <depend>rcpputils</depend>
   <depend>rcutils</depend>
   <depend>rosidl_buffer_backend_registry</depend>
+  <depend>rosidl_runtime_c</depend>
+  <depend>rosidl_typesupport_c</depend>
   <depend>rosidl_typesupport_fastrtps_c</depend>
   <depend>rosidl_typesupport_fastrtps_cpp</depend>
+  <depend>rosidl_typesupport_xcdr_c</depend>
+  <depend>rosidl_typesupport_xcdr_cpp</depend>
   <depend>rmw</depend>
   <depend>rmw_test_fixture</depend>
   <depend>tracetools</depend>
@@ -33,6 +37,7 @@
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_lint_auto</test_depend>
   <test_depend>ament_lint_common</test_depend>
+  <test_depend>rosidl_typesupport_xcdr_cpp_tests</test_depend>
 
   <member_of_group>rmw_implementation_packages</member_of_group>
   <member_of_group>rmw_test_fixture_implementation_packages</member_of_group>

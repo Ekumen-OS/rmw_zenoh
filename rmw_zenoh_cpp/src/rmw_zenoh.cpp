@@ -35,6 +35,7 @@
 #include "detail/logging.hpp"
 #include "detail/message_type_support.hpp"
 #include "detail/qos.hpp"
+#include "detail/region_context.hpp"
 #include "detail/rmw_context_impl_s.hpp"
 #include "detail/serialization_format.hpp"
 #include "detail/type_support_common.hpp"
@@ -333,13 +334,14 @@ rmw_fini_publisher_allocation(
 
 //==============================================================================
 /// Create a publisher and return a handle to that publisher.
-rmw_publisher_t *
-rmw_create_publisher(
+static rmw_publisher_t *
+create_publisher(
   const rmw_node_t * node,
   const rosidl_message_type_support_t * type_supports,
   const char * topic_name,
   const rmw_qos_profile_t * qos_profile,
-  const rmw_publisher_options_t * publisher_options)
+  const rmw_publisher_options_t * publisher_options,
+  const std::shared_ptr<rmw_zenoh_cpp::RegionContext> & region)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, nullptr);
   RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
@@ -376,7 +378,8 @@ rmw_create_publisher(
   }
 
   // Get the RMW type support.
-  const rosidl_message_type_support_t * type_support = find_message_type_support(type_supports);
+  const rosidl_message_type_support_t * type_support =
+    region ? region->base : find_message_type_support(type_supports);
   if (type_support == nullptr) {
     // error was already set by find_message_type_support
     return nullptr;
@@ -447,7 +450,8 @@ rmw_create_publisher(
   rmw_publisher->data = reinterpret_cast<void *>(const_cast<rmw_node_t *>(node));
   rmw_publisher->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
   rmw_publisher->options = *publisher_options;
-  rmw_publisher->can_loan_messages = false;
+  node_data->get_pub_data(rmw_publisher)->region = region;
+  rmw_publisher->can_loan_messages = static_cast<bool>(region);
   rmw_publisher->topic_name = rcutils_strdup(topic_name, *allocator);
   RMW_CHECK_FOR_NULL_WITH_MSG(
     rmw_publisher->topic_name,
@@ -473,6 +477,37 @@ rmw_create_publisher(
 }
 
 //==============================================================================
+rmw_publisher_t *
+rmw_create_publisher(
+  const rmw_node_t * node, const rosidl_message_type_support_t * support, const char * topic,
+  const rmw_qos_profile_t * qos, const rmw_publisher_options_t * options)
+{
+  return create_publisher(node, support, topic, qos, options, nullptr);
+}
+
+rmw_publisher_t *
+rmw_create_publisher_with_context(
+  const rmw_node_t * node, const rosidl_message_type_support_t * support,
+  const rosidl_runtime_c__message_context_t * context, const char * topic,
+  const rmw_qos_profile_t * qos, const rmw_publisher_options_t * options)
+{
+  if (!context && support && find_message_type_support(support)) {
+    return rmw_create_publisher(node, support, topic, qos, options);
+  }
+  if (!context) {
+    rmw_reset_error();
+  }
+  std::shared_ptr<rmw_zenoh_cpp::RegionContext> region;
+  const auto ret = rmw_zenoh_cpp::RegionContext::create(support, context, true, region);
+  if (ret != RMW_RET_OK) {
+    if (ret == RMW_RET_UNSUPPORTED) {
+      RMW_SET_ERROR_MSG("type or context does not support a Zenoh region writer");
+    }
+    return nullptr;
+  }
+  return create_publisher(node, support, topic, qos, options, region);
+}
+
 /// Finalize a given publisher handle, reclaim the resources, and deallocate the publisher handle.
 rmw_ret_t
 rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
@@ -499,6 +534,10 @@ rmw_destroy_publisher(rmw_node_t * node, rmw_publisher_t * publisher)
   }
   auto pub_data = node_data->get_pub_data(publisher);
   if (pub_data == nullptr) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  if (pub_data->has_region_loans()) {
+    RMW_SET_ERROR_MSG("cannot destroy publisher with outstanding region loans");
     return RMW_RET_INVALID_ARGUMENT;
   }
   // Remove any event callbacks registered to this publisher.
@@ -558,17 +597,50 @@ rmw_serialization_support_init(
 }
 
 //==============================================================================
-/// Borrow a loaned ROS message.
+static rmw_ret_t
+get_loan_publisher(
+  const rmw_publisher_t * publisher, rmw_zenoh_cpp::PublisherDataPtr & data)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    publisher, publisher->implementation_identifier, rmw_zenoh_cpp::rmw_zenoh_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  auto * node = static_cast<rmw_node_t *>(publisher->data);
+  RMW_CHECK_ARGUMENT_FOR_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(node->context, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(node->context->impl, RMW_RET_INVALID_ARGUMENT);
+  auto node_data = node->context->impl->get_node_data(node);
+  RMW_CHECK_ARGUMENT_FOR_NULL(node_data, RMW_RET_INVALID_ARGUMENT);
+  data = node_data->get_pub_data(publisher);
+  RMW_CHECK_ARGUMENT_FOR_NULL(data, RMW_RET_INVALID_ARGUMENT);
+  return RMW_RET_OK;
+}
+
 rmw_ret_t
 rmw_borrow_loaned_message(
   const rmw_publisher_t * publisher,
   const rosidl_message_type_support_t * type_support,
   void ** ros_message)
 {
-  static_cast<void>(publisher);
-  static_cast<void>(type_support);
-  static_cast<void>(ros_message);
-  return RMW_RET_UNSUPPORTED;
+  return rmw_borrow_loaned_message_with_context(publisher, type_support, nullptr, ros_message);
+}
+
+rmw_ret_t
+rmw_borrow_loaned_message_with_context(
+  const rmw_publisher_t * publisher,
+  const rosidl_message_type_support_t * type_support,
+  const rosidl_runtime_c__message_context_t * context,
+  void ** ros_message)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(type_support, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
+  if (*ros_message) {
+    RMW_SET_ERROR_MSG("loan output must be null");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  rmw_zenoh_cpp::PublisherDataPtr data;
+  auto ret = get_loan_publisher(publisher, data);
+  return ret == RMW_RET_OK ? data->borrow_region(type_support, context, ros_message) : ret;
 }
 
 //==============================================================================
@@ -578,9 +650,10 @@ rmw_return_loaned_message_from_publisher(
   const rmw_publisher_t * publisher,
   void * loaned_message)
 {
-  static_cast<void>(publisher);
-  static_cast<void>(loaned_message);
-  return RMW_RET_UNSUPPORTED;
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  rmw_zenoh_cpp::PublisherDataPtr data;
+  auto ret = get_loan_publisher(publisher, data);
+  return ret == RMW_RET_OK ? data->return_region(loaned_message) : ret;
 }
 
 //==============================================================================
@@ -632,10 +705,18 @@ rmw_publish_loaned_message(
   void * ros_message,
   rmw_publisher_allocation_t * allocation)
 {
-  static_cast<void>(publisher);
-  static_cast<void>(ros_message);
   static_cast<void>(allocation);
-  return RMW_RET_UNSUPPORTED;
+  return rmw_publish_region_loan(publisher, &ros_message);
+}
+
+rmw_ret_t
+rmw_publish_region_loan(const rmw_publisher_t * publisher, void ** message)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(message, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(*message, RMW_RET_INVALID_ARGUMENT);
+  rmw_zenoh_cpp::PublisherDataPtr data;
+  auto ret = get_loan_publisher(publisher, data);
+  return ret == RMW_RET_OK ? data->publish_region(message) : ret;
 }
 
 //==============================================================================
@@ -882,13 +963,14 @@ rmw_fini_subscription_allocation(
 
 //==============================================================================
 /// Create a subscription and return a handle to that subscription.
-rmw_subscription_t *
-rmw_create_subscription(
+static rmw_subscription_t *
+create_subscription(
   const rmw_node_t * node,
   const rosidl_message_type_support_t * type_supports,
   const char * topic_name,
   const rmw_qos_profile_t * qos_profile,
-  const rmw_subscription_options_t * subscription_options)
+  const rmw_subscription_options_t * subscription_options,
+  const std::shared_ptr<rmw_zenoh_cpp::RegionContext> & region)
 {
   RMW_CHECK_ARGUMENT_FOR_NULL(node, nullptr);
   RMW_CHECK_ARGUMENT_FOR_NULL(node->data, nullptr);
@@ -925,7 +1007,8 @@ rmw_create_subscription(
     return nullptr;
   }
 
-  const rosidl_message_type_support_t * type_support = find_message_type_support(type_supports);
+  const rosidl_message_type_support_t * type_support =
+    region ? region->base : find_message_type_support(type_supports);
   if (type_support == nullptr) {
     // error was already set by find_message_type_support
     return nullptr;
@@ -999,7 +1082,8 @@ rmw_create_subscription(
   rmw_subscription->data = static_cast<void *>(node_data->get_sub_data(rmw_subscription).get());
   rmw_subscription->implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
   rmw_subscription->options = *subscription_options;
-  rmw_subscription->can_loan_messages = false;
+  node_data->get_sub_data(rmw_subscription)->region = region;
+  rmw_subscription->can_loan_messages = static_cast<bool>(region);
   rmw_subscription->is_cft_enabled = false;
   rmw_subscription->is_cft_supported = false;
   rmw_subscription->topic_name = rcutils_strdup(topic_name, *allocator);
@@ -1025,7 +1109,44 @@ rmw_create_subscription(
 }
 
 //==============================================================================
-/// Finalize a given subscription handle, reclaim the resources, and deallocate the subscription
+rmw_subscription_t *
+rmw_create_subscription(
+  const rmw_node_t * node, const rosidl_message_type_support_t * support, const char * topic,
+  const rmw_qos_profile_t * qos, const rmw_subscription_options_t * options)
+{
+  return create_subscription(node, support, topic, qos, options, nullptr);
+}
+
+rmw_subscription_t *
+rmw_create_subscription_with_context(
+  const rmw_node_t * node, const rosidl_message_type_support_t * support,
+  const rosidl_runtime_c__message_context_t * context, const char * topic,
+  const rmw_qos_profile_t * qos, const rmw_subscription_options_t * options)
+{
+  if (!context && support && find_message_type_support(support)) {
+    return rmw_create_subscription(node, support, topic, qos, options);
+  }
+  if (!context) {
+    rmw_reset_error();
+  }
+  if (options && options->acceptable_buffer_backends && *options->acceptable_buffer_backends &&
+    std::strcmp(options->acceptable_buffer_backends, "cpu") != 0)
+  {
+    RMW_SET_ERROR_MSG("region subscriptions require CPU storage");
+    return nullptr;
+  }
+  std::shared_ptr<rmw_zenoh_cpp::RegionContext> region;
+  const auto ret = rmw_zenoh_cpp::RegionContext::create(support, context, false, region);
+  if (ret != RMW_RET_OK) {
+    if (ret == RMW_RET_UNSUPPORTED) {
+      RMW_SET_ERROR_MSG("type or context does not support a Zenoh region reader");
+    }
+    return nullptr;
+  }
+  return create_subscription(node, support, topic, qos, options, region);
+}
+
+/// Finalize a subscription and reclaim its resources.
 rmw_ret_t
 rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
 {
@@ -1058,6 +1179,10 @@ rmw_destroy_subscription(rmw_node_t * node, rmw_subscription_t * subscription)
   rcutils_allocator_t * allocator = &node->context->options.allocator;
 
   // Finally remove the SubscriptionData from NodeData.
+  if (sub_data->has_region_loans()) {
+    RMW_SET_ERROR_MSG("cannot destroy subscription with outstanding region loans");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
   node_data->delete_sub_data(subscription);
 
   allocator->deallocate(const_cast<char *>(subscription->topic_name), allocator->state);
@@ -1363,7 +1488,43 @@ rmw_take_serialized_message_with_info(
 }
 
 //==============================================================================
-/// Take an incoming ROS message, loaned by the middleware.
+static rmw_ret_t
+get_loan_subscription(
+  const rmw_subscription_t * subscription, rmw_zenoh_cpp::SubscriptionData * & data)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_TYPE_IDENTIFIERS_MATCH(
+    subscription, subscription->implementation_identifier, rmw_zenoh_cpp::rmw_zenoh_identifier,
+    return RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  data = static_cast<rmw_zenoh_cpp::SubscriptionData *>(subscription->data);
+  RMW_CHECK_ARGUMENT_FOR_NULL(data, RMW_RET_INVALID_ARGUMENT);
+  return RMW_RET_OK;
+}
+
+static rmw_ret_t
+take_region_loan(
+  const rmw_subscription_t * subscription, const rosidl_runtime_c__message_context_t * context,
+  void ** loaned_message, bool * taken, rmw_message_info_t * info)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  RMW_CHECK_ARGUMENT_FOR_NULL(taken, RMW_RET_INVALID_ARGUMENT);
+  *taken = false;
+  if (*loaned_message) {
+    RMW_SET_ERROR_MSG("loan output must be null");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  rmw_zenoh_cpp::SubscriptionData * data;
+  auto ret = get_loan_subscription(subscription, data);
+  if (ret != RMW_RET_OK) {
+    return ret;
+  }
+  ret = data->take_region(context, loaned_message, taken, info);
+  TRACETOOLS_TRACEPOINT(
+    rmw_take, static_cast<const void *>(subscription), static_cast<const void *>(*loaned_message),
+    (info && *taken ? info->source_timestamp : 0LL), *taken);
+  return ret;
+}
+
 rmw_ret_t
 rmw_take_loaned_message(
   const rmw_subscription_t * subscription,
@@ -1371,11 +1532,20 @@ rmw_take_loaned_message(
   bool * taken,
   rmw_subscription_allocation_t * allocation)
 {
-  static_cast<void>(subscription);
-  static_cast<void>(loaned_message);
-  static_cast<void>(taken);
+  return rmw_take_loaned_message_with_context(
+    subscription, nullptr, loaned_message, taken, allocation);
+}
+
+rmw_ret_t
+rmw_take_loaned_message_with_context(
+  const rmw_subscription_t * subscription,
+  const rosidl_runtime_c__message_context_t * context,
+  void ** loaned_message,
+  bool * taken,
+  rmw_subscription_allocation_t * allocation)
+{
   static_cast<void>(allocation);
-  return RMW_RET_UNSUPPORTED;
+  return take_region_loan(subscription, context, loaned_message, taken, nullptr);
 }
 
 //==============================================================================
@@ -1388,12 +1558,22 @@ rmw_take_loaned_message_with_info(
   rmw_message_info_t * message_info,
   rmw_subscription_allocation_t * allocation)
 {
-  static_cast<void>(subscription);
-  static_cast<void>(loaned_message);
-  static_cast<void>(taken);
-  static_cast<void>(message_info);
+  return rmw_take_loaned_message_with_info_and_context(
+    subscription, nullptr, loaned_message, taken, message_info, allocation);
+}
+
+rmw_ret_t
+rmw_take_loaned_message_with_info_and_context(
+  const rmw_subscription_t * subscription,
+  const rosidl_runtime_c__message_context_t * context,
+  void ** loaned_message,
+  bool * taken,
+  rmw_message_info_t * message_info,
+  rmw_subscription_allocation_t * allocation)
+{
+  RMW_CHECK_ARGUMENT_FOR_NULL(message_info, RMW_RET_INVALID_ARGUMENT);
   static_cast<void>(allocation);
-  return RMW_RET_UNSUPPORTED;
+  return take_region_loan(subscription, context, loaned_message, taken, message_info);
 }
 
 //==============================================================================
@@ -1403,9 +1583,10 @@ rmw_return_loaned_message_from_subscription(
   const rmw_subscription_t * subscription,
   void * loaned_message)
 {
-  static_cast<void>(subscription);
-  static_cast<void>(loaned_message);
-  return RMW_RET_UNSUPPORTED;
+  RMW_CHECK_ARGUMENT_FOR_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  rmw_zenoh_cpp::SubscriptionData * data;
+  auto ret = get_loan_subscription(subscription, data);
+  return ret == RMW_RET_OK ? data->return_region(loaned_message) : ret;
 }
 
 //==============================================================================

@@ -17,6 +17,7 @@
 // https://github.com/ros2/rmw_fastrtps/blob/469624e3d483290d6f88fe4b89ee5feaa7694e61/rmw_fastrtps_cpp/src/type_support_common.hpp
 
 #include <string>
+#include <cstring>
 #include <sstream>
 
 #include "rmw/error_handling.h"
@@ -24,9 +25,24 @@
 #include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
 
 #include "type_support_common.hpp"
+#include "rosidl_typesupport_xcdr_c/message_type_support.h"
+#include "rosidl_typesupport_xcdr_cpp/identifier.hpp"
 
 namespace rmw_zenoh_cpp
 {
+TopicType::TopicType(const rosidl_message_type_support_t * support)
+{
+  if (std::strcmp(support->typesupport_identifier, rosidl_typesupport_xcdr_cpp__identifier) == 0) {
+    const auto * callbacks = static_cast<const rosidl_message_xcdr_type_support_t *>(support->data);
+    name = std::string(callbacks->message_namespace) + "::dds_::" + callbacks->message_name + "_";
+  } else {
+    const auto * callbacks = static_cast<const message_type_support_callbacks_t *>(support->data);
+    serializer = std::make_unique<MessageTypeSupport>(callbacks);
+    name = serializer->get_name();
+    has_buffer_fields = callbacks->has_buffer_fields;
+  }
+}
+
 ///=============================================================================
 std::string
 _create_type_name(

@@ -43,6 +43,8 @@
 #include "message_type_support.hpp"
 #include "logging_macros.hpp"
 #include "qos.hpp"
+#include "region_context.hpp"
+#include "rosidl_typesupport_xcdr_c/message_type_support.h"
 #include "liveliness_utils.hpp"
 
 #include "rcpputils/scope_exit.hpp"
@@ -53,6 +55,7 @@
 #include "rosidl_runtime_c/type_hash.h"
 
 #include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
+#include "type_support_common.hpp"
 
 namespace rmw_zenoh_cpp
 {
@@ -97,10 +100,8 @@ std::shared_ptr<SubscriptionData> SubscriptionData::make(
   rcutils_allocator_t * allocator = &node->context->options.allocator;
 
   const rosidl_type_hash_t * type_hash = type_support->get_type_hash_func(type_support);
-  auto callbacks = static_cast<const message_type_support_callbacks_t *>(type_support->data);
-  auto message_type_support = std::make_unique<MessageTypeSupport>(callbacks);
-
-  const bool has_buffer_fields = callbacks->has_buffer_fields;
+  TopicType topic_type(type_support);
+  const bool has_buffer_fields = topic_type.has_buffer_fields;
   // A transient-local subscription can only receive history through its base
   // advanced subscriber, so its custom buffer endpoints would never provide it.
   const bool use_buffer_endpoints = has_buffer_fields &&
@@ -249,7 +250,7 @@ std::shared_ptr<SubscriptionData> SubscriptionData::make(
     liveliness::TopicInfo{
       std::move(domain_id),
       topic_name,
-      message_type_support->get_name(),
+      topic_type.name,
       type_hash_c_str,
       adapted_qos_profile,
       backend_types}  // Include backends only when buffer endpoints are enabled.
@@ -269,7 +270,7 @@ std::shared_ptr<SubscriptionData> SubscriptionData::make(
       std::move(entity),
       std::move(session),
       type_support->data,
-      std::move(message_type_support),
+      std::move(topic_type.serializer),
       sub_options,
       use_buffer_endpoints,
       my_backend_types
@@ -936,6 +937,107 @@ bool SubscriptionData::detach_condition_and_queue_is_empty(rmw_wait_set_data_t *
 }
 
 ///=============================================================================
+SubscriptionData::RegionLoan::~RegionLoan()
+{
+  if (view) {
+    rosidl_typesupport_xcdr_c_destroy_message(baseline->handle(), view);
+  }
+}
+
+bool SubscriptionData::has_region_loans() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return !region_loans_.empty();
+}
+
+rmw_ret_t SubscriptionData::return_region(void * message)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!region) {
+    RMW_SET_ERROR_MSG("subscription does not support region loans");
+    return RMW_RET_UNSUPPORTED;
+  }
+  if (region_loans_.erase(message) == 0) {
+    RMW_SET_ERROR_MSG("message is not a loan from this subscription");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  return RMW_RET_OK;
+}
+
+rmw_ret_t SubscriptionData::take_region(
+  const rosidl_runtime_c__message_context_t * context, void ** message,
+  bool * taken, rmw_message_info_t * info)
+try
+{
+  *taken = false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!region) {
+    RMW_SET_ERROR_MSG("subscription does not support region loans");
+    return RMW_RET_UNSUPPORTED;
+  }
+  std::shared_ptr<RegionContext> effective;
+  auto ret = region->refine(context, effective);
+  if (ret != RMW_RET_OK) {
+    return ret;
+  }
+  if (is_shutdown_ || message_queue_.empty()) {
+    return RMW_RET_OK;
+  }
+  auto loan = std::make_unique<RegionLoan>();
+  loan->baseline = region;
+  loan->sample = std::move(message_queue_.front());
+  message_queue_.pop_front();
+  const auto & payload = loan->sample->payload;
+  if (!payload.size() || loan->sample->endpoint_info) {
+    RMW_SET_ERROR_MSG("region loan requires a nonempty CPU CDR payload");
+    return RMW_RET_ERROR;
+  }
+  // Payload already owns either the contiguous Zenoh slice or a coalesced
+  // buffer. Never substitute the endpoint's maximum for the received length.
+  rosidl_memory_region_t storage{{const_cast<uint8_t *>(payload.data()), 0}, payload.size()};
+  if (RCUTILS_RET_OK != rosidl_typesupport_xcdr_c_cast_message_at(
+      region->handle(), storage, &loan->view) || !loan->view)
+  {
+    if (!rmw_error_is_set()) {
+      RMW_SET_ERROR_MSG("failed to cast incoming region payload");
+    }
+    return RMW_RET_ERROR;
+  }
+  ret = region->validate(loan->view);
+  if (ret == RMW_RET_OK && effective != region) {
+    ret = effective->validate(loan->view);
+  }
+  if (ret != RMW_RET_OK) {
+    return ret;
+  }
+  void * view = loan->view;
+  const auto & sample = *loan->sample;
+  region_loans_.emplace(view, std::move(loan));
+  fill_message_info(sample, info);
+  *message = view;
+  *taken = true;
+  return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("failed to allocate subscription region loan");
+  return RMW_RET_BAD_ALLOC;
+} catch (const std::exception & e) {
+  RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("failed to take region: %s", e.what());
+  return RMW_RET_ERROR;
+}
+
+void SubscriptionData::fill_message_info(const Message & sample, rmw_message_info_t * info)
+{
+  if (info) {
+    info->source_timestamp = sample.attachment.source_timestamp();
+    info->received_timestamp = sample.recv_timestamp;
+    info->publication_sequence_number = sample.attachment.sequence_number();
+    info->reception_sequence_number = reception_sn_.fetch_add(1, std::memory_order_relaxed);
+    info->publisher_gid.implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
+    memcpy(info->publisher_gid.data, sample.attachment.copy_gid().data(), RMW_GID_STORAGE_SIZE);
+    info->from_intra_process = false;
+  }
+}
+
 rmw_ret_t SubscriptionData::take_one_message(
   void * ros_message,
   rmw_message_info_t * message_info,
@@ -944,6 +1046,10 @@ rmw_ret_t SubscriptionData::take_one_message(
   *taken = false;
 
   std::lock_guard<std::mutex> lock(mutex_);
+  if (region) {
+    RMW_SET_ERROR_MSG("typed take requires a plain subscription; take the region loan instead");
+    return RMW_RET_UNSUPPORTED;
+  }
   if (entity_ && entity_->topic_info().has_value()) {
     RMW_ZENOH_ROSIDL_BUFFER_LOG_DEBUG_NAMED(
       "rmw_zenoh_cpp",
@@ -1017,19 +1123,7 @@ rmw_ret_t SubscriptionData::take_one_message(
     return RMW_RET_ERROR;
   }
 
-  if (message_info != nullptr) {
-    message_info->source_timestamp = msg_data->attachment.source_timestamp();
-    message_info->received_timestamp = msg_data->recv_timestamp;
-    message_info->publication_sequence_number = msg_data->attachment.sequence_number();
-    message_info->reception_sequence_number =
-      reception_sn_.fetch_add(1, std::memory_order_relaxed);
-    message_info->publisher_gid.implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
-    memcpy(
-      message_info->publisher_gid.data,
-      msg_data->attachment.copy_gid().data(),
-      RMW_GID_STORAGE_SIZE);
-    message_info->from_intra_process = false;
-  }
+  fill_message_info(*msg_data, message_info);
   *taken = true;
 
   return RMW_RET_OK;
@@ -1082,19 +1176,7 @@ rmw_ret_t SubscriptionData::take_serialized_message(
 
   *taken = true;
 
-  if (message_info != nullptr) {
-    message_info->source_timestamp = msg_data->attachment.source_timestamp();
-    message_info->received_timestamp = msg_data->recv_timestamp;
-    message_info->publication_sequence_number = msg_data->attachment.sequence_number();
-    message_info->reception_sequence_number =
-      reception_sn_.fetch_add(1, std::memory_order_relaxed);
-    message_info->publisher_gid.implementation_identifier = rmw_zenoh_cpp::rmw_zenoh_identifier;
-    memcpy(
-      message_info->publisher_gid.data,
-      msg_data->attachment.copy_gid().data(),
-      RMW_GID_STORAGE_SIZE);
-    message_info->from_intra_process = false;
-  }
+  fill_message_info(*msg_data, message_info);
 
   return RMW_RET_OK;
 }

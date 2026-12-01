@@ -39,6 +39,8 @@
 #include "message_type_support.hpp"
 #include "logging_macros.hpp"
 #include "qos.hpp"
+#include "region_context.hpp"
+#include "rosidl_typesupport_xcdr_c/message_type_support.h"
 #include "zenoh_utils.hpp"
 
 #include "rcpputils/scope_exit.hpp"
@@ -49,6 +51,7 @@
 #include "rosidl_runtime_c/type_hash.h"
 
 #include "rosidl_typesupport_fastrtps_cpp/message_type_support.h"
+#include "type_support_common.hpp"
 
 #include "tracetools/tracetools.h"
 
@@ -88,10 +91,8 @@ std::shared_ptr<PublisherData> PublisherData::make(
   rcutils_allocator_t * allocator = &node->context->options.allocator;
 
   const rosidl_type_hash_t * type_hash = type_support->get_type_hash_func(type_support);
-  auto callbacks = static_cast<const message_type_support_callbacks_t *>(type_support->data);
-  auto message_type_support = std::make_unique<MessageTypeSupport>(callbacks);
-
-  const bool has_buffer_fields = callbacks->has_buffer_fields;
+  TopicType topic_type(type_support);
+  const bool has_buffer_fields = topic_type.has_buffer_fields;
   // Buffer backends do not support transient-local durability. Those publishers
   // use only the base Zenoh publisher, which provides the required history cache.
   const bool use_buffer_endpoints = has_buffer_fields &&
@@ -100,7 +101,7 @@ std::shared_ptr<PublisherData> PublisherData::make(
   RMW_ZENOH_ROSIDL_BUFFER_LOG_DEBUG_NAMED("rmw_zenoh_cpp",
     "[PublisherData::make] Creating publisher for topic '%s', "
     "type name '%s', has_buffer_fields: '%d', use_buffer_endpoints: '%d'",
-    topic_name.c_str(), message_type_support->get_name(), has_buffer_fields,
+    topic_name.c_str(), topic_type.name.c_str(), has_buffer_fields,
     use_buffer_endpoints);
 
   // Get installed backends metadata if buffer endpoints are enabled.
@@ -144,7 +145,7 @@ std::shared_ptr<PublisherData> PublisherData::make(
     liveliness::TopicInfo{
       std::move(domain_id),
       topic_name,
-      message_type_support->get_name(),
+      topic_type.name,
       type_hash_c_str,
       adapted_qos_profile,
       use_buffer_endpoints ? std::make_optional(backend_metadata) : std::nullopt}
@@ -178,7 +179,7 @@ std::shared_ptr<PublisherData> PublisherData::make(
       std::move(session),
       std::move(token),
       type_support->data,
-      std::move(message_type_support),
+      std::move(topic_type.serializer),
       use_buffer_endpoints,
       backend_metadata
     });
@@ -490,11 +491,160 @@ rmw_ret_t PublisherData::publish_buffer_aware(
 }
 
 ///=============================================================================
+PublisherData::RegionLoan::~RegionLoan()
+{
+  if (view) {
+    rosidl_typesupport_xcdr_c_destroy_message(baseline->handle(), view);
+  }
+}
+
+bool PublisherData::has_region_loans() const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  return !region_loans_.empty();
+}
+
+rmw_ret_t PublisherData::borrow_region(
+  const rosidl_message_type_support_t * type_support,
+  const rosidl_runtime_c__message_context_t * context, void ** message)
+try
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!region || !region->max_size) {
+    RMW_SET_ERROR_MSG("publisher does not support bounded region loans");
+    return RMW_RET_UNSUPPORTED;
+  }
+  if (is_shutdown_) {
+    RMW_SET_ERROR_MSG("cannot borrow from a shut down publisher");
+    return RMW_RET_ERROR;
+  }
+  if (type_support != region->base &&
+    (!type_support->func ||
+    get_message_typesupport_handle(type_support, region->base->typesupport_identifier) !=
+    region->base))
+  {
+    if (!rmw_error_is_set()) {
+      RMW_SET_ERROR_MSG("loan type does not match publisher type");
+    }
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  auto loan = std::make_unique<RegionLoan>();
+  loan->baseline = region;
+  auto ret = region->refine(context, loan->effective);
+  if (ret != RMW_RET_OK) {
+    return ret;
+  }
+  // The baseline defines the physical layout. A refinement adds validation
+  // requirements; it does not change the layout used for compaction.
+  loan->bytes.resize(region->max_size);
+  rosidl_memory_region_t storage{{loan->bytes.data(), 0}, loan->bytes.size()};
+  if (RCUTILS_RET_OK != rosidl_typesupport_xcdr_c_construct_message_at(
+      region->handle(), storage, &loan->view) || !loan->view)
+  {
+    if (!rmw_error_is_set()) {
+      RMW_SET_ERROR_MSG("failed to construct region loan");
+    }
+    return RMW_RET_ERROR;
+  }
+  void * view = loan->view;
+  region_loans_.emplace(view, std::move(loan));
+  *message = view;
+  return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("failed to allocate publisher region loan");
+  return RMW_RET_BAD_ALLOC;
+} catch (const std::exception & e) {
+  RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("failed to borrow region: %s", e.what());
+  return RMW_RET_ERROR;
+}
+
+rmw_ret_t PublisherData::return_region(void * message)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!region) {
+    RMW_SET_ERROR_MSG("publisher does not support region loans");
+    return RMW_RET_UNSUPPORTED;
+  }
+  if (region_loans_.erase(message) == 0) {
+    RMW_SET_ERROR_MSG("message is not a loan from this publisher");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  return RMW_RET_OK;
+}
+
+rmw_ret_t PublisherData::publish_region(void ** message)
+try
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!region) {
+    RMW_SET_ERROR_MSG("publisher does not support region loans");
+    return RMW_RET_UNSUPPORTED;
+  }
+  auto it = region_loans_.find(*message);
+  if (it == region_loans_.end()) {
+    RMW_SET_ERROR_MSG("message is not a loan from this publisher");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  auto loan = std::move(it->second);
+  region_loans_.erase(it);
+  *message = nullptr;  // Accepted: every subsequent outcome consumes the loan.
+  if (is_shutdown_ || !base_endpoint_ || !base_endpoint_->pub) {
+    RMW_SET_ERROR_MSG("region publisher is not available");
+    return RMW_RET_ERROR;
+  }
+  const auto backing = rosidl_typesupport_xcdr_c_get_backing_storage(region->handle(), loan->view);
+  if (backing.location.address != loan->bytes.data() || backing.size != loan->bytes.size()) {
+    RMW_SET_ERROR_MSG("region view no longer refers to its writer loan");
+    return RMW_RET_ERROR;
+  }
+  auto ret = region->validate(loan->view);
+  if (ret == RMW_RET_OK && loan->effective != region) {
+    ret = loan->effective->validate(loan->view);
+  }
+  if (ret != RMW_RET_OK) {
+    return ret;
+  }
+  const auto used = rosidl_typesupport_xcdr_c_compact_message_in_place(
+    region->handle(), loan->view);
+  if (!used.location.address) {
+    if (!rmw_error_is_set()) {
+      RMW_SET_ERROR_MSG("failed to compact writer region");
+    }
+    return RMW_RET_ERROR;
+  }
+  loan->view = nullptr;  // Successful compaction already destroyed the view.
+  if (used.location.address != loan->bytes.data() || !used.size || used.size > loan->bytes.size()) {
+    RMW_SET_ERROR_MSG("invalid extent returned by region compaction");
+    return RMW_RET_ERROR;
+  }
+  loan->bytes.resize(used.size);
+  auto opts = zenoh::ext::AdvancedPublisher::PutOptions::create_default();
+  opts.put_options.attachment = AttachmentData(
+    sequence_number_++, get_system_time_in_ns(), entity_->copy_gid()).serialize_to_zbytes();
+  zenoh::ZResult result;
+  base_endpoint_->pub->put(zenoh::Bytes(std::move(loan->bytes)), std::move(opts), &result);
+  if (result != Z_OK) {
+    RMW_SET_ERROR_MSG("failed to publish region payload");
+    return RMW_RET_ERROR;
+  }
+  return RMW_RET_OK;
+} catch (const std::bad_alloc &) {
+  RMW_SET_ERROR_MSG("failed to allocate region publication");
+  return RMW_RET_BAD_ALLOC;
+} catch (const std::exception & e) {
+  RMW_SET_ERROR_MSG_WITH_FORMAT_STRING("region publication failed: %s", e.what());
+  return RMW_RET_ERROR;
+}
+
 rmw_ret_t PublisherData::publish(
   const void * ros_message,
   ShmContext * shm)
 {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (region) {
+    RMW_SET_ERROR_MSG("typed publish requires a plain publisher; publish the region loan instead");
+    return RMW_RET_UNSUPPORTED;
+  }
   if (is_shutdown_) {
     RMW_SET_ERROR_MSG("Unable to publish as the publisher has been shutdown.");
     return RMW_RET_ERROR;
